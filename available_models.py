@@ -1,36 +1,25 @@
 import json
 import random
 import re
-import uuid
 
 from action_token import DEFAULT_USER_AGENT, gemini_base_url, gemini_source_path
 
 
-def get_models(session, action_token: dict, auth_user: str = "", language: str = "en") -> list[dict]:
+def get_chat_resume_setting(session, action_token: dict, conversation_id: str, auth_user: str = "", language: str = "en") -> dict:
     """
-    Calls batchexecute (rpcids=otAQ7b) using dynamic bl and f.sid from WIZ_global_data
-    and returns each model's full routing info (model_id, name, capacity, capacity_field, model_number).
+    Calls batchexecute (rpcids=hNvQHb) to fetch the latest turn's (c_id, r_id, rc_id)
+    for an existing Gemini Web conversation so it can be continued.
+    Accepts conversation_id with or without the 'c_' prefix.
     """
+    conv_id = conversation_id.strip()
+    if not conv_id.startswith("c_"):
+        conv_id = f"c_{conv_id}"
+    bare_id = conv_id[2:]
+
     url = f"{gemini_base_url(auth_user)}/_/BardChatUi/data/batchexecute"
-
-    batch_header = [None] * 17
-    batch_header[0] = 1
-    batch_header[8] = [4, 5, 6, 8]
-    batch_header[16] = str(uuid.uuid4())
-
-    headers = {
-        "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
-        "Origin": "https://gemini.google.com",
-        "Referer": "https://gemini.google.com/",
-        "User-Agent": DEFAULT_USER_AGENT,
-        "X-Same-Domain": "1",
-        "x-goog-ext-525001261-jspb": json.dumps(batch_header, separators=(",", ":")),
-        "x-goog-ext-73010989-jspb": "[0]",
-    }
-
     params = {
-        "rpcids": "otAQ7b",
-        "source-path": gemini_source_path(auth_user),
+        "rpcids": "hNvQHb",
+        "source-path": f"{gemini_source_path(auth_user)}/{bare_id}",
         "hl": language,
         "_reqid": str(random.randint(10000, 99999)),
         "rt": "c",
@@ -40,111 +29,74 @@ def get_models(session, action_token: dict, auth_user: str = "", language: str =
     if action_token.get("f_sid"):
         params["f.sid"] = action_token["f_sid"]
 
+    inner_req = json.dumps([conv_id, 10, None, 1, [1], [4], None, 1], separators=(",", ":"))
+    f_req = json.dumps([[["hNvQHb", inner_req, None, "generic"]]], separators=(",", ":"))
+
+    headers = {
+        "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+        "Origin": "https://gemini.google.com",
+        "Referer": "https://gemini.google.com/",
+        "User-Agent": DEFAULT_USER_AGENT,
+        "X-Same-Domain": "1",
+    }
     data = {
         "at": action_token["at"],
-        "f.req": '[[["otAQ7b","[]",null,"generic"]]]',
+        "f.req": f_req,
     }
 
     response = session.post(url, params=params, data=data, headers=headers, timeout=30)
     response.raise_for_status()
-    return parse_models_response(response.text)
+    return parse_response_ids(response.text)
 
 
-def _compute_capacity(tiers, capabilities) -> tuple[int, int]:
-    tiers_set = {x for x in (tiers or []) if isinstance(x, int)}
-    caps_set = {x for x in (capabilities or []) if isinstance(x, int)}
-
-    if 21 in tiers_set:
-        return 1, 13
-    if 22 in tiers_set:
-        return 2, 13
-    if 115 in caps_set:
-        return 4, 12
-    if 16 in tiers_set or 106 in caps_set:
-        return 3, 12
-    if 8 in tiers_set or 19 in caps_set:
-        return 2, 12
-    return 1, 12
-
-
-def _slug(value: str) -> str:
-    return re.sub(r"[^a-z0-9.]+", "-", value.strip().lower()).strip("-")
-
-
-def parse_models_response(raw_text: str) -> list[dict]:
-    cleaned = raw_text.strip()
+def parse_response_ids(raw_payload: str) -> dict:
+    cleaned = raw_payload.strip()
     if cleaned.startswith(")]}'"):
         cleaned = cleaned[4:].strip()
+    cleaned = re.sub(r"^\d+\s*", "", cleaned)
+    json_chunks = re.split(r"\n\d+\n", cleaned)
 
-    models = []
-    seen_ids = set()
+    c_id = None
+    r_id = None
+    rc_id = None
 
-    # Decode JSON chunks (handles length-prefixed batchexecute frames)
-    blocks = re.split(r"\n\d+\n", re.sub(r"^\d+\s*", "", cleaned))
-    for block in blocks:
-        block = block.strip()
-        if not block.startswith("["):
+    for chunk in json_chunks:
+        chunk = chunk.strip()
+        if not chunk.startswith("["):
             continue
         try:
-            outer = json.loads(block)
+            outer = json.loads(chunk)
         except json.JSONDecodeError:
             continue
 
-        for entry in outer if isinstance(outer, list) else []:
-            if not (isinstance(entry, list) and len(entry) >= 3 and entry[0] == "wrb.fr" and entry[1] == "otAQ7b"):
-                continue
-            if not isinstance(entry[2], str):
+        for item in outer if isinstance(outer, list) else []:
+            if not (isinstance(item, list) and len(item) >= 3 and item[0] == "wrb.fr" and item[2]):
                 continue
             try:
-                payload = json.loads(entry[2])
-            except json.JSONDecodeError:
+                inner_data = json.loads(item[2])
+            except (json.JSONDecodeError, TypeError):
                 continue
 
-            if not isinstance(payload, list) or len(payload) < 16:
+            if not (isinstance(inner_data, list) and inner_data and isinstance(inner_data[0], list)):
                 continue
 
-            capacity, capacity_field = _compute_capacity(
-                payload[1] if len(payload) > 1 else None,
-                payload[2] if len(payload) > 2 else None,
-            )
-            raw_models = payload[15] if isinstance(payload[15], list) else []
+            turns = inner_data[0]
+            if not turns or not isinstance(turns[0], list):
+                continue
 
-            for m_entry in raw_models:
-                if not isinstance(m_entry, list) or not m_entry:
-                    continue
-                fields = m_entry[0] if isinstance(m_entry[0], list) else m_entry
-                if not fields or not isinstance(fields[0], str) or not fields[0]:
-                    continue
+            current_turn = turns[0]
+            if current_turn and isinstance(current_turn[0], list):
+                header_pair = current_turn[0]
+                if len(header_pair) > 0 and isinstance(header_pair[0], str) and header_pair[0].startswith("c_"):
+                    c_id = header_pair[0]
+                if len(header_pair) > 1 and isinstance(header_pair[1], str) and header_pair[1].startswith("r_"):
+                    r_id = header_pair[1]
 
-                model_id = fields[0]
-                if model_id in seen_ids:
-                    continue
-                seen_ids.add(model_id)
+            if len(current_turn) > 3 and isinstance(current_turn[3], list) and current_turn[3]:
+                level1 = current_turn[3][0]
+                if isinstance(level1, list) and level1 and isinstance(level1[0], list) and level1[0]:
+                    rc_candidate = level1[0][0]
+                    if isinstance(rc_candidate, str) and rc_candidate.startswith("rc_"):
+                        rc_id = rc_candidate
 
-                category = _first_str(fields, [1, 10])
-                display = _first_str(fields, [11, 19, 1])
-                raw_num = fields[17] if len(fields) > 17 and fields[17] is not None else (fields[9] if len(fields) > 9 else None)
-                model_number = raw_num if isinstance(raw_num, int) and raw_num > 0 else 1
-
-                name_src = display or category or model_id
-                slug_name = _slug(name_src)
-                public_name = slug_name if slug_name.startswith("gemini-") else f"gemini-{slug_name}"
-
-                models.append({
-                    "name": public_name,
-                    "display_name": display or category or model_id,
-                    "category": category,
-                    "model_id": model_id,
-                    "capacity": capacity,
-                    "capacity_field": capacity_field,
-                    "model_number": model_number,
-                })
-
-    return models
-
-
-def _first_str(arr: list, indices: list[int]) -> str:
-    for idx in indices:
-        if idx < len(arr) and isinstance(arr[idx], str) and arr[idx].strip():
-            return arr[idx].strip()
-    return ""
+    return {"c_id": c_id or "", "r_id": r_id or "", "rc_id": rc_id or ""}
