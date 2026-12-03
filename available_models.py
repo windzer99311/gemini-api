@@ -1,88 +1,150 @@
-import uuid
 import json
+import random
 import re
-def get_models(session,action_token):
-    url = "https://gemini.google.com/_/BardChatUi/data/batchexecute"
+import uuid
+
+from action_token import DEFAULT_USER_AGENT, gemini_base_url, gemini_source_path
+
+
+def get_models(session, action_token: dict, auth_user: str = "", language: str = "en") -> list[dict]:
+    """
+    Calls batchexecute (rpcids=otAQ7b) using dynamic bl and f.sid from WIZ_global_data
+    and returns each model's full routing info (model_id, name, capacity, capacity_field, model_number).
+    """
+    url = f"{gemini_base_url(auth_user)}/_/BardChatUi/data/batchexecute"
+
+    batch_header = [None] * 17
+    batch_header[0] = 1
+    batch_header[8] = [4, 5, 6, 8]
+    batch_header[16] = str(uuid.uuid4())
 
     headers = {
-        "x-goog-ext-525001261-jspb": f'[1,null,null,null,null,null,null,null,[4,5,6,8],null,null,null,null,null,null,null,"{str(uuid.uuid4())}"]',
-        # has to change when you want image generation
-        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+        "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+        "Origin": "https://gemini.google.com",
+        "Referer": "https://gemini.google.com/",
+        "User-Agent": DEFAULT_USER_AGENT,
+        "X-Same-Domain": "1",
+        "x-goog-ext-525001261-jspb": json.dumps(batch_header, separators=(",", ":")),
+        "x-goog-ext-73010989-jspb": "[0]",
     }
-    # Query parameters
+
     params = {
         "rpcids": "otAQ7b",
-        "source-path": "/",
-        "bl": "boq_assistant-bard-web-server_20260716.08_p0",
-        "f.sid": "4955096486147164424",
-        "hl": "en",
-        "_reqid": "36256",
-        "rt": "c"
+        "source-path": gemini_source_path(auth_user),
+        "hl": language,
+        "_reqid": str(random.randint(10000, 99999)),
+        "rt": "c",
     }
+    if action_token.get("bl"):
+        params["bl"] = action_token["bl"]
+    if action_token.get("f_sid"):
+        params["f.sid"] = action_token["f_sid"]
 
-    # Form data payload
     data = {
+        "at": action_token["at"],
         "f.req": '[[["otAQ7b","[]",null,"generic"]]]',
-        "at": action_token.get("at")
     }
-    session.headers.update(headers)
-    # Send the POST request
-    response = session.post(url, params=params, data=data,verify=False)
-    MODEL_IDS = parse_all_model_ids(response.text)
-    return MODEL_IDS
 
-def parse_all_model_ids(raw_response: str) -> dict:
-    """
-    Dynamically extracts Gemini models by recursively searching the JSON structure,
-    making it immune to Google shifting array indices.
-    """
-    model_ids = {}
-
-    # 1. Safely extract the wrb.fr payload
-    match = re.search(r'\["wrb\.fr",\s*"[^"]*",\s*("(?:[^"\\]|\\.)*")', raw_response)
-    if not match:
-        raise ValueError("Could not find wrb.fr JSON payload in response.")
-
-    # 2. Parse nested JSON layers safely
-    inner_json_str = json.loads(match.group(1))
-    data = json.loads(inner_json_str)
-
-    # 3. Recursive function to find the models anywhere in the array
-    # 3. Recursive function to find the models anywhere in the array
-    def find_models(item):
-        if isinstance(item, list):
-            # A model definition usually looks like:
-            # ["fbb127bbb056c959", "Flash", "All-around help", ...]
-            if (len(item) >= 3 and
-                    isinstance(item[0], str) and re.fullmatch(r'[a-f0-9]{16}', item[0]) and
-                    isinstance(item[1], str) and isinstance(item[2], str)):
-
-                name = item[1]
-                # Ensure the name is short, NOT another hex hash, and not a UI label
-                if (len(name) < 20 and
-                        not re.fullmatch(r'[a-f0-9]{16}', name) and
-                        name not in ["Files", "Sources", "Video gallery", "Aspect ratio"]):
-                    model_ids[name] = item[0]
-
-            # Keep digging deeper into nested lists
-            for sub_item in item:
-                find_models(sub_item)
-
-    # Start the recursive search
-    find_models(data)
-
-    # 4. Extract "Thinking" fallback (since it is a sub-mode, not a primary model)
-    if "Thinking" in raw_response and "Thinking" not in model_ids:
-        # We can dynamically regex for the exact 16-char hash associated with thinking logic
-        # 5bf011840784117a is universally used for Extended Thinking
-        if "5bf011840784117a" in raw_response:
-            model_ids["Thinking"] = "5bf011840784117a"
-
-    return model_ids
+    response = session.post(url, params=params, data=data, headers=headers, timeout=30)
+    response.raise_for_status()
+    return parse_models_response(response.text)
 
 
-# --- Run your exact data ---
-# raw_data = ''''''
+def _compute_capacity(tiers, capabilities) -> tuple[int, int]:
+    tiers_set = {x for x in (tiers or []) if isinstance(x, int)}
+    caps_set = {x for x in (capabilities or []) if isinstance(x, int)}
 
-# MODEL_IDS = parse_all_model_ids(raw_data)
-# print("MODEL_IDS =", json.dumps(MODEL_IDS, indent=4))
+    if 21 in tiers_set:
+        return 1, 13
+    if 22 in tiers_set:
+        return 2, 13
+    if 115 in caps_set:
+        return 4, 12
+    if 16 in tiers_set or 106 in caps_set:
+        return 3, 12
+    if 8 in tiers_set or 19 in caps_set:
+        return 2, 12
+    return 1, 12
+
+
+def _slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9.]+", "-", value.strip().lower()).strip("-")
+
+
+def parse_models_response(raw_text: str) -> list[dict]:
+    cleaned = raw_text.strip()
+    if cleaned.startswith(")]}'"):
+        cleaned = cleaned[4:].strip()
+
+    models = []
+    seen_ids = set()
+
+    # Decode JSON chunks (handles length-prefixed batchexecute frames)
+    blocks = re.split(r"\n\d+\n", re.sub(r"^\d+\s*", "", cleaned))
+    for block in blocks:
+        block = block.strip()
+        if not block.startswith("["):
+            continue
+        try:
+            outer = json.loads(block)
+        except json.JSONDecodeError:
+            continue
+
+        for entry in outer if isinstance(outer, list) else []:
+            if not (isinstance(entry, list) and len(entry) >= 3 and entry[0] == "wrb.fr" and entry[1] == "otAQ7b"):
+                continue
+            if not isinstance(entry[2], str):
+                continue
+            try:
+                payload = json.loads(entry[2])
+            except json.JSONDecodeError:
+                continue
+
+            if not isinstance(payload, list) or len(payload) < 16:
+                continue
+
+            capacity, capacity_field = _compute_capacity(
+                payload[1] if len(payload) > 1 else None,
+                payload[2] if len(payload) > 2 else None,
+            )
+            raw_models = payload[15] if isinstance(payload[15], list) else []
+
+            for m_entry in raw_models:
+                if not isinstance(m_entry, list) or not m_entry:
+                    continue
+                fields = m_entry[0] if isinstance(m_entry[0], list) else m_entry
+                if not fields or not isinstance(fields[0], str) or not fields[0]:
+                    continue
+
+                model_id = fields[0]
+                if model_id in seen_ids:
+                    continue
+                seen_ids.add(model_id)
+
+                category = _first_str(fields, [1, 10])
+                display = _first_str(fields, [11, 19, 1])
+                raw_num = fields[17] if len(fields) > 17 and fields[17] is not None else (fields[9] if len(fields) > 9 else None)
+                model_number = raw_num if isinstance(raw_num, int) and raw_num > 0 else 1
+
+                name_src = display or category or model_id
+                slug_name = _slug(name_src)
+                public_name = slug_name if slug_name.startswith("gemini-") else f"gemini-{slug_name}"
+
+                models.append({
+                    "name": public_name,
+                    "display_name": display or category or model_id,
+                    "category": category,
+                    "model_id": model_id,
+                    "capacity": capacity,
+                    "capacity_field": capacity_field,
+                    "model_number": model_number,
+                })
+
+    return models
+
+
+def _first_str(arr: list, indices: list[int]) -> str:
+    for idx in indices:
+        if idx < len(arr) and isinstance(arr[idx], str) and arr[idx].strip():
+            return arr[idx].strip()
+    return ""
