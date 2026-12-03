@@ -1,6 +1,5 @@
 import base64
 import json
-import os
 import random
 import re
 import uuid
@@ -16,11 +15,9 @@ from available_models import get_models
 from continue_old_chat import get_chat_resume_setting
 
 app = FastAPI(title="New Version Gemini Web Reverse API")
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-COOKIE_FILE = os.path.join(BASE_DIR, "cookies.json")
-MODEL_FILE = os.path.join(BASE_DIR, "models.json")
-CONV_FILE = os.path.join(BASE_DIR, "conversation_state.json")
+COOKIE_FILE = "/tmp/cookies.json"
+MODEL_FILE = "/tmp/model.json"
+CONV_FILE = "/tmp/conversation_state.json"
 
 THINKING_LEVELS = {
     "low": 1,
