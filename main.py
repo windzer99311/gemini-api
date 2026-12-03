@@ -1,110 +1,143 @@
-from fastapi import FastAPI, Form, File, UploadFile
-from fastapi.responses import JSONResponse
-import requests, json, re, urllib3, os
+import base64
+import json
+import os
+import random
+import re
 import uuid
-from action_token import get_action_token
+from typing import Optional
+
+import requests
+from fastapi import FastAPI, File, Form, UploadFile
+from fastapi.responses import JSONResponse
+
+from action_token import DEFAULT_USER_AGENT, gemini_base_url, get_action_token
+from add_attachment import upload_attachment
 from available_models import get_models
-from add_attachment import return_attachment
 from continue_old_chat import get_chat_resume_setting
-app = FastAPI()
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-model_list={1:"cf41b0e0dd7d53e5",2:"fbb127bbb056c959",3:"9d8ca3786ebdfbea"}
-url = "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
-params = {
-    "bl": "boq_assistant-bard-web-server_20260716.08_p0",
-    "f.sid": "-6520936063234361995",
-    "hl": "en-GB",
-    "_reqid": "4049185",
-    "rt": "c"
+
+app = FastAPI(title="New Version Gemini Web Reverse API")
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+COOKIE_FILE = os.path.join(BASE_DIR, "cookies.json")
+MODEL_FILE = os.path.join(BASE_DIR, "models.json")
+CONV_FILE = os.path.join(BASE_DIR, "conversation_state.json")
+
+THINKING_LEVELS = {
+    "low": 1,
+    "medium": 4,
+    "high": 2,
 }
 
-# Use /tmp/ for serverless environments like Vercel
-COOKIE_FILE = "/tmp/cookies.json"
-MODEL_FILE = "/tmp/model.json"
-CONV_FILE = "/tmp/conversation_state.json"
+IMAGE_URL_RE = re.compile(r"^https://lh3\.googleusercontent\.com/(?:gg-dl|gg)/")
+PLACEHOLDER_RE = re.compile(r"^https?://googleusercontent\.com/(?:image_generation_content|img_gen)/\d+\s*$")
 
-# --- Shared session (created once, reused across requests) ---
-_session = None
 
-def get_session():
-    global _session
-    if _session is None:
-        _session = requests.session()
-    return _session
+def _parse_cookie_header(cookie_header: str) -> dict:
+    cookies = {}
+    for part in cookie_header.split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            cookies[k.strip()] = v.strip()
+    return cookies
 
-@app.get("/")
-def read_root():
-    return {"message": "It's working!"}
 
-def build_model_config(model_hash: str) -> list:
-    client_uuid = str(uuid.uuid4()).upper()
-    return f'[1,null,null,null,"{model_hash}",null,null,null,[4,5,6,8],null,null,null,null,null,1,1,"{client_uuid}"]'
+def _build_session(cookie_data: dict) -> requests.Session:
+    session = requests.Session()
+    cookies = cookie_data.get("cookies", {})
+    for k, v in cookies.items():
+        session.cookies.set(k, v, domain=".google.com")
+    return session
 
-PLACEHOLDER_RE = re.compile(r'^http://googleusercontent\.com/image_generation_content/\d+\s*$')
 
-def send_message(session, action_token, message,selected_model,attachment, language, conversation_id, response_id, choice_id,):
-    if attachment:
-        attachment_data = return_attachment(session, attachment)
-    else:
-        attachment_data =None
-    headers = get_header(selected_model)
-    inner_array = [
-        [message, 0, None, attachment_data, None, None, 0],
-        [language],
-        [conversation_id, response_id, choice_id, None, None, None, None, None, None, ""],
-        "",
-        "", None, [1], 1, None, None, 1, 0,
-        None, None, None, None, None, [[0]], 0,
-        None, None, None, None, None, None, None, None, 1,
-        None, None, [4], None, None, None, None, None, None, None, None, None, None,
-        [1], None, None, None, None, None, None, None, None, None, None, None,
-        0, None, None, None, None, None,
-        str(uuid.uuid4()),
-        None, [1], None, None, None, None, None, None,
-        2, None, None, None, None, None, None, None, None, None, None,
-        1, 1, None, None, None, None, None, None, None, None, None, None, 0
-    ]
-    payload = {
-        "f.req": json.dumps([None, json.dumps(inner_array)]),
-        "at": action_token.get("at")
+def _load_json(path: str, default=None):
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return default
+
+
+def _save_json(path: str, data) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def build_model_headers(model_info: dict, request_id: str, generation_id: str, thinking_level: int = 1) -> dict:
+    """
+    Builds the new Gemini Web request headers:
+      - x-goog-ext-525001261-jspb (model_id, capacity at index 11 or 12, model_number, thinking_level, generation_id)
+      - x-goog-ext-525005358-jspb ([request_id, 1])
+      - x-goog-ext-73010989-jspb  ("[0]")
+      - x-goog-ext-73010990-jspb  ("[0,0,0]")
+    """
+    cap_field = model_info.get("capacity_field", 12)
+    offset = cap_field - 12
+    header_arr = [None] * (17 + offset)
+    header_arr[0] = 1
+    header_arr[4] = model_info["model_id"]
+    header_arr[7] = 0
+    header_arr[8] = [4, 5, 6, 8]
+    header_arr[cap_field - 1] = model_info.get("capacity", 1)
+    header_arr[14 + offset] = model_info.get("model_number", 1)
+    header_arr[15 + offset] = thinking_level
+    header_arr[16 + offset] = generation_id
+
+    return {
+        "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+        "Origin": "https://gemini.google.com",
+        "Referer": "https://gemini.google.com/",
+        "User-Agent": DEFAULT_USER_AGENT,
+        "X-Same-Domain": "1",
+        "x-goog-ext-525001261-jspb": json.dumps(header_arr, separators=(",", ":")),
+        "x-goog-ext-525005358-jspb": json.dumps([request_id, 1], separators=(",", ":")),
+        "x-goog-ext-73010989-jspb": "[0]",
+        "x-goog-ext-73010990-jspb": "[0,0,0]",
     }
-    session.headers.update(headers)
-    response = session.post(url, params=params, stream=True, data=payload, verify=False)
-    full_text = ""
-    printed_len = 0
-    seen_images = set()
-    for line in response.iter_lines(decode_unicode=True):
-        if line is None:
-            continue
-        full_text += line + "\n"
 
-        parsed = parse_response(full_text)
 
-        text_state = parsed.get("text")
-        if text_state and len(text_state) > printed_len:
-            new_chunk = text_state[printed_len:]
-            printed_len = len(text_state)
-            # skip the internal image placeholder token, it's not real content
+def build_generate_inner(
+    prompt: str,
+    attachment_data: Optional[list],
+    model_number: int,
+    language: str,
+    request_id: str,
+    conversation_id: str = "",
+    response_id: str = "",
+    choice_id: str = "",
+) -> list:
+    """
+    Builds the new 81-element StreamGenerate inner payload.
+    """
+    if attachment_data:
+        message_content = [prompt, 0, None, attachment_data, None, None, 0]
+    else:
+        message_content = [prompt]
 
-            if not PLACEHOLDER_RE.match(text_state.strip()):
-                if "http://googleusercontent.com/image_generation_content" not in new_chunk:
-                    print(new_chunk, end="", flush=True)
+    metadata = [conversation_id, response_id, choice_id, None, None, None, None, None, None, ""]
 
-        for img_url in parsed.get("image_urls", []):
-            if img_url not in seen_images:
-                seen_images.add(img_url + "=s1024-rj?alr=yes")
-    resolved_urls = []
-    if seen_images:
-        img_1 = seen_images.pop()
-        img_2 = session.get(img_1)
-        img_3 = session.get(img_2.text)
-        resolved_urls.append(img_3.text)
-    print()
-    return full_text, resolved_urls
+    inner = [None] * 81
+    inner[0] = message_content
+    inner[1] = [language]
+    inner[2] = metadata
+    inner[6] = [1]
+    inner[7] = 1
+    inner[10] = 1
+    inner[11] = 0
+    inner[17] = [[0]]
+    inner[18] = 0
+    inner[27] = 1
+    inner[30] = [4]
+    inner[41] = [1]
+    inner[53] = 0
+    inner[59] = request_id
+    inner[61] = []
+    inner[68] = 1
+    inner[79] = model_number
+    inner[80] = 1
+    return inner
 
-IMAGE_URL_RE = re.compile(r'^https://lh3\.googleusercontent\.com/gg-dl/')
 
-def _find_image_urls(node, urls):
+def _find_image_urls(node, urls: list) -> None:
     if isinstance(node, str):
         if IMAGE_URL_RE.match(node):
             urls.append(node)
@@ -115,9 +148,10 @@ def _find_image_urls(node, urls):
         for v in node.values():
             _find_image_urls(v, urls)
 
-def parse_response(raw_text):
-    blocks = re.split(r'\n\d+\n', raw_text)
-    result = {}
+
+def parse_stream_response(raw_text: str) -> dict:
+    blocks = re.split(r"\n\d+\n", raw_text)
+    result = {"conversation_id": "", "response_id": "", "choice_id": "", "text": "", "image_urls": []}
     image_urls = []
 
     for block in blocks:
@@ -129,28 +163,30 @@ def parse_response(raw_text):
         except json.JSONDecodeError:
             continue
 
-        for entry in outer:
-            if not isinstance(entry, list) or len(entry) < 3 or entry[0] != "wrb.fr":
-                continue
-            inner_raw = entry[2]
-            if not inner_raw:
+        for entry in outer if isinstance(outer, list) else []:
+            if not (isinstance(entry, list) and len(entry) >= 3 and entry[0] == "wrb.fr" and entry[2]):
                 continue
             try:
-                inner = json.loads(inner_raw)
+                inner = json.loads(entry[2])
             except (json.JSONDecodeError, TypeError):
                 continue
 
-            if len(inner) > 1 and isinstance(inner[1], list) and len(inner[1]) >= 2:
-                result["conversation_id"] = inner[1][0]
-                result["response_id"] = inner[1][1]
+            if isinstance(inner, list) and len(inner) > 1 and isinstance(inner[1], list) and len(inner[1]) >= 2:
+                if isinstance(inner[1][0], str):
+                    result["conversation_id"] = inner[1][0]
+                if isinstance(inner[1][1], str):
+                    result["response_id"] = inner[1][1]
 
-            if len(inner) > 4 and isinstance(inner[4], list) and inner[4]:
+            if isinstance(inner, list) and len(inner) > 4 and isinstance(inner[4], list) and inner[4]:
                 candidate = inner[4][0]
                 if isinstance(candidate, list) and len(candidate) > 1:
-                    result["choice_id"] = candidate[0]
+                    if isinstance(candidate[0], str):
+                        result["choice_id"] = candidate[0]
                     text_field = candidate[1]
                     if isinstance(text_field, list) and text_field and isinstance(text_field[0], str):
-                        result["text"] = text_field[0]
+                        text = text_field[0]
+                        if not PLACEHOLDER_RE.match(text.strip()):
+                            result["text"] = text
 
             _find_image_urls(inner, image_urls)
 
@@ -158,148 +194,194 @@ def parse_response(raw_text):
         result["image_urls"] = list(dict.fromkeys(image_urls))
     return result
 
-def set_cookies():
-    with open(COOKIE_FILE, "r") as f:
-        cookies = json.load(f)
-    return cookies
 
-def get_header(selected_model):
-    headers = {
-        "x-goog-ext-525001261-jspb": build_model_config(selected_model),
-        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
-    }
-    return headers
+def _download_image_b64(session: requests.Session, img_url: str) -> str:
+    """Downloads a Google-hosted generated image with authenticated cookies and returns base64."""
+    sized_url = img_url if "=s" in img_url else f"{img_url}=s1024-rj"
+    resp = session.get(sized_url, headers={"User-Agent": DEFAULT_USER_AGENT}, timeout=60, allow_redirects=True)
+    if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image/"):
+        return base64.b64encode(resp.content).decode("ascii")
+    return ""
 
-def load_conv_state(session,action_token,old_conversation):
-    if old_conversation:
-        result = get_chat_resume_setting(session=session, action_token=action_token, conversation_id=old_conversation)
-        return {"conversation_id": result["c_id"], "response_id": result["r_id"], "choice_id": result["rc_id"]}
-    if os.path.exists(CONV_FILE):
-        with open(CONV_FILE, "r") as f:
-            return json.load(f)
-    return {"conversation_id": "", "response_id": "", "choice_id": ""}
 
-def save_conv_state(conv_id, resp_id, cho_id):
-    with open(CONV_FILE, "w") as f:
-        json.dump({
-            "conversation_id": conv_id or "",
-            "response_id": resp_id or "",
-            "choice_id": cho_id or ""
-        }, f, indent=4)
+def _resolve_model(models: list[dict], requested: str) -> dict:
+    if not models:
+        raise ValueError("No models available. Call POST /set_cookies first.")
+    req = (requested or "").strip().lower()
+    if req.isdigit():
+        idx = int(req) - 1
+        if 0 <= idx < len(models):
+            return models[idx]
+    for m in models:
+        if m["name"].lower() == req or m["model_id"].lower() == req or m["display_name"].lower() == req:
+            return m
+    return models[0]
 
-@app.post('/set_cookies')
+
+@app.get("/")
+def root():
+    return {"status": "New Version Gemini Web Reverse API running"}
+
+
+@app.get("/models")
+def list_models():
+    models = _load_json(MODEL_FILE, [])
+    return {"models": models}
+
+
+@app.post("/set_cookies")
 def api_set_cookies(data: dict):
-    psid = data.get("__Secure-1PSID")
-    psidts = data.get("__Secure-1PSIDTS")
+    """
+    Accepts either:
+      {"cookie_header": "SID=...; __Secure-1PSID=...; __Secure-1PSIDTS=..."}
+    or:
+      {"__Secure-1PSID": "...", "__Secure-1PSIDTS": "...", "auth_user": ""}
+    """
+    cookie_header = (data.get("cookie_header") or "").strip()
+    if cookie_header:
+        cookies = _parse_cookie_header(cookie_header)
+    else:
+        cookies = {k: v for k, v in data.items() if k != "auth_user" and isinstance(v, str) and v.strip()}
 
-    if not psid or not psidts:
-        return JSONResponse(status_code=400, content={"success": False, "error": "Both __Secure-1PSID and __Secure-1PSIDTS are required"})
+    if not cookies.get("__Secure-1PSID") or not cookies.get("__Secure-1PSIDTS"):
+        return JSONResponse(
+            status_code=400,
+            content={"success": False, "error": "Both __Secure-1PSID and __Secure-1PSIDTS are required (or pass full cookie_header)."},
+        )
 
-    cookie_data = {
-        "__Secure-1PSID": psid,
-        "__Secure-1PSIDTS": psidts
-    }
-
-    with open(COOKIE_FILE, "w") as f:
-        json.dump(cookie_data, f, indent=4)
+    auth_user = str(data.get("auth_user") or "").strip()
+    cookie_payload = {"auth_user": auth_user, "cookies": cookies}
+    _save_json(COOKIE_FILE, cookie_payload)
 
     try:
-        session = get_session()
-        session.cookies.update(cookie_data)
-        action_token = get_action_token(session=session)
-        models = get_models(session=session, action_token=action_token)
-
+        session = _build_session(cookie_payload)
+        action_token = get_action_token(session, auth_user=auth_user)
+        models = get_models(session, action_token, auth_user=auth_user)
+        _save_json(MODEL_FILE, models)
         return {
             "success": True,
-            "message": "Cookies saved successfully.",
-            "available_models": models
+            "message": "Cookies verified and models discovered.",
+            "available_models": models,
         }
     except Exception as e:
         return JSONResponse(status_code=500, content={"success": False, "error": str(e)})
 
-@app.post('/set_model')
-def api_set_model(data: dict):
-    model_hash = data.get("model_hash")
 
-    if not model_hash:
-        return JSONResponse(status_code=400, content={"success": False, "error": "model_hash is required"})
-
-    model_data = {
-        "model": model_hash
-    }
-
-    with open(MODEL_FILE, "w") as f:
-        json.dump(model_data, f, indent=4)
-
-    return {"success": True, "message": "Model saved successfully to model.json"}
-
-
-@app.post('/chat')
+@app.post("/chat")
 def chat(
-        message: str = Form(...),
-        previous_chat_continue: str = Form("false"),
-        model: str = Form("1"),
-        attachment: UploadFile = File(None),  # Optional file
-        old_conversation: str = Form(None),
+    message: str = Form(...),
+    previous_chat_continue: str = Form("false"),
+    model: str = Form("gemini-auto"),
+    attachment: Optional[UploadFile] = File(None),
+    old_conversation: Optional[str] = Form(None),
+    thinking_level: str = Form("low"),
+    include_image_b64: str = Form("false"),
 ):
-    print("old_conversation: ",old_conversation)
-    # 1. Handle continuation flag
-    should_continue = str(previous_chat_continue).lower() == "true"
+    cookie_data = _load_json(COOKIE_FILE)
+    if not cookie_data:
+        return JSONResponse(status_code=400, content={"success": False, "error": "Cookies not set. Call POST /set_cookies first."})
 
-    # 2. Select model safely
-    try:
-        selected_model = model_list[int(model)]
-    except (ValueError, IndexError):
-        selected_model = model_list[1]  # Fallback default
-
-    # 3. Read the attachment bytes synchronously (no await needed)
-    attachment_bytes = None
-    if attachment:
-        attachment_bytes = attachment.file.read()
-
-    session = get_session()
+    models = _load_json(MODEL_FILE, [])
+    auth_user = cookie_data.get("auth_user", "")
+    session = _build_session(cookie_data)
 
     try:
-        cookies = set_cookies()
-    except FileNotFoundError:
-        return JSONResponse(status_code=400, content={"success": False, "error": "Cookies not found. Please use /set_cookies first."})
-
-    # selected_model = model_id.get("model")
-    headers = get_header(selected_model)
-    session.cookies.update(cookies)
-
-    try:
-        action_token = get_action_token(session=session)
+        action_token = get_action_token(session, auth_user=auth_user)
+        if not models:
+            models = get_models(session, action_token, auth_user=auth_user)
+            _save_json(MODEL_FILE, models)
+        selected_model = _resolve_model(models, model)
     except Exception as e:
-        return JSONResponse(status_code=500, content={"success": False, "error": f"Failed to get action token. Ensure cookies are valid. Error: {str(e)}"})
+        return JSONResponse(status_code=500, content={"success": False, "error": f"Session init failed: {e}"})
 
-    session.headers.update(headers)
-    language = "en-GB"
+    # Optional attachment upload via new content-push.googleapis.com endpoint
+    attachment_data = None
+    if attachment is not None:
+        file_bytes = attachment.file.read()
+        if file_bytes:
+            try:
+                attachment_data = upload_attachment(
+                    session,
+                    file_bytes,
+                    filename=attachment.filename or "reference.png",
+                    mime_type=attachment.content_type or "",
+                )
+            except Exception as e:
+                return JSONResponse(status_code=500, content={"success": False, "error": f"Attachment upload failed: {e}"})
 
-    if should_continue :
-        state = load_conv_state(session,action_token,old_conversation)
-        conversation_id = state.get("conversation_id", "")
-        response_id = state.get("response_id", "")
-        choice_id = state.get("choice_id", "")
+    # Conversation state / resume
+    should_continue = previous_chat_continue.strip().lower() == "true"
+    conv_id, resp_id, choice_id = "", "", ""
+    if should_continue:
+        if old_conversation and old_conversation.strip():
+            resumed = get_chat_resume_setting(session, action_token, old_conversation.strip(), auth_user=auth_user)
+            conv_id, resp_id, choice_id = resumed["c_id"], resumed["r_id"], resumed["rc_id"]
+        else:
+            saved = _load_json(CONV_FILE, {})
+            conv_id = saved.get("conversation_id", "")
+            resp_id = saved.get("response_id", "")
+            choice_id = saved.get("choice_id", "")
     else:
-        conversation_id = ""
-        response_id = ""
-        choice_id = ""
-        save_conv_state("", "", "")
+        _save_json(CONV_FILE, {"conversation_id": "", "response_id": "", "choice_id": ""})
 
-    full_text, resolved_urls = send_message(session, action_token, message, selected_model, attachment_bytes, language,
-                                            conversation_id, response_id, choice_id)
+    language = "en"
+    request_id = str(uuid.uuid4())
+    generation_id = str(uuid.uuid4())
+    t_level = THINKING_LEVELS.get(thinking_level.strip().lower(), 1)
 
-    get_details = parse_response(full_text)
-    conversation_id = get_details.get("conversation_id", conversation_id)
-    response_id = get_details.get("response_id", response_id)
-    choice_id = get_details.get("choice_id", choice_id)
+    headers = build_model_headers(selected_model, request_id, generation_id, thinking_level=t_level)
+    inner = build_generate_inner(
+        prompt=message,
+        attachment_data=attachment_data,
+        model_number=selected_model.get("model_number", 1),
+        language=language,
+        request_id=request_id,
+        conversation_id=conv_id,
+        response_id=resp_id,
+        choice_id=choice_id,
+    )
 
-    save_conv_state(conversation_id, response_id, choice_id)
-
-    return {
-        "success": True,
-        "text": get_details.get("text", ""),
-        "image_urls": resolved_urls,
-        "conversation_id": conversation_id
+    outer = [None, json.dumps(inner, separators=(",", ":"))]
+    form_data = {
+        "at": action_token["at"],
+        "f.req": json.dumps(outer, separators=(",", ":")),
     }
+
+    params = {
+        "at": action_token["at"],
+        "hl": language,
+        "_reqid": str(random.randint(10000, 99999)),
+        "rt": "c",
+    }
+    if action_token.get("bl"):
+        params["bl"] = action_token["bl"]
+    if action_token.get("f_sid"):
+        params["f.sid"] = action_token["f_sid"]
+
+    gen_url = f"{gemini_base_url(auth_user)}/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"
+    resp = session.post(gen_url, params=params, data=form_data, headers=headers, timeout=180)
+    resp.raise_for_status()
+
+    parsed = parse_stream_response(resp.text)
+    new_conv = parsed["conversation_id"] or conv_id
+    new_resp = parsed["response_id"] or resp_id
+    new_choice = parsed["choice_id"] or choice_id
+    _save_json(CONV_FILE, {"conversation_id": new_conv, "response_id": new_resp, "choice_id": new_choice})
+
+    images_b64 = []
+    if include_image_b64.strip().lower() == "true":
+        for img_url in parsed["image_urls"]:
+            b64 = _download_image_b64(session, img_url)
+            if b64:
+                images_b64.append(b64)
+
+    result = {
+        "success": True,
+        "model": selected_model["name"],
+        "text": parsed["text"],
+        "image_urls": parsed["image_urls"],
+        "conversation_id": new_conv,
+    }
+    if images_b64:
+        result["images_b64"] = images_b64
+    return result
